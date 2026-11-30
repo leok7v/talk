@@ -29,7 +29,7 @@ model's URL:
 
     ~/huggingface.co/leok7v/whistle/whistle.cact
     ~/huggingface.co/leok7v/Falcon-H1-Tiny-Tool-Calling-90M-GGUF/Falcon-H1-Tiny-90M-Tool-Calling-Q8_0.gguf
-    ~/huggingface.co/leok7v/supertonic/supertonic-q8.safetensors
+    ~/huggingface.co/leok7v/supertonic/supertonic-talk-q8_0.safetensors
     ~/huggingface.co/leok7v/moonshine-tiny/model.safetensors
     ~/huggingface.co/leok7v/Qwen3.5-0.8B-Astra-GGUF/Qwen3.5-0.8B-Astra-Q8_0.gguf
     ~/huggingface.co/leok7v/sr-corrnet-ss/sr-corrnet-ss-2-5spk.safetensors

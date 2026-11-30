@@ -910,35 +910,45 @@ static void product(struct supertonic * tts, float * y, const float * x,
     }
 }
 
+static int32_t reach(int32_t k, int32_t dilation, bool causal) {
+    const int32_t span = dilation * (k - 1);
+    return causal ? span : span / 2;
+}
+
+static void shifted(struct supertonic * tts, int32_t kind, float * y,
+                    int64_t ys, const float * x, const float * b,
+                    int32_t rows, int32_t n, int64_t shift, int32_t k) {
+    const int64_t head = shift > 0 ? 0 : -shift < n ? -shift : n;
+    const int64_t tail = shift < 0 ? 0 : shift < n ? shift : n;
+    const int64_t body = n - head - tail;
+    const struct map_args first = {
+        .y = y, .a = x, .b = b, .op = kind, .rows = rows,
+        .cols = (int32_t)head, .ys = { 0, ys, 1 }, .as = { 0, n, 0 },
+        .bs = { 0, k, 0 }
+    };
+    const struct map_args middle = {
+        .y = y + head, .a = body > 0 ? x + head + shift : x, .b = b,
+        .op = kind, .rows = rows, .cols = (int32_t)body, .ys = { 0, ys, 1 },
+        .as = { 0, n, 1 }, .bs = { 0, k, 0 }
+    };
+    const struct map_args last = {
+        .y = y + n - tail, .a = x + n - 1, .b = b, .op = kind, .rows = rows,
+        .cols = (int32_t)tail, .ys = { 0, ys, 1 }, .as = { 0, n, 0 },
+        .bs = { 0, k, 0 }
+    };
+    op(tts, &first);
+    op(tts, &middle);
+    op(tts, &last);
+}
+
 static const float * unfolded(struct supertonic * tts, const float * x,
                               int32_t ci, int32_t n, int32_t k,
                               int32_t dilation, bool causal) {
-    const int32_t span = dilation * (k - 1);
-    const int32_t left = causal ? span : span / 2;
+    const int32_t left = reach(k, dilation, causal);
     float * taps = arena(tts, (int64_t)ci * k * n);
     for (int32_t kk = 0; kk < k; kk++) {
-        const int64_t shift = (int64_t)kk * dilation - left;
-        const int64_t head = shift > 0 ? 0 : -shift < n ? -shift : n;
-        const int64_t tail = shift < 0 ? 0 : shift < n ? shift : n;
-        const int64_t body = n - head - tail;
-        float * out = taps + (int64_t)kk * n;
-        const struct map_args first = {
-            .y = out, .a = x, .op = OP_COPY, .rows = ci, .cols = (int32_t)head,
-            .ys = { 0, (int64_t)k * n, 1 }, .as = { 0, n, 0 }
-        };
-        const struct map_args middle = {
-            .y = out + head, .a = body > 0 ? x + head + shift : x,
-            .op = OP_COPY, .rows = ci, .cols = (int32_t)body,
-            .ys = { 0, (int64_t)k * n, 1 }, .as = { 0, n, 1 }
-        };
-        const struct map_args last = {
-            .y = out + n - tail, .a = x + n - 1, .op = OP_COPY, .rows = ci,
-            .cols = (int32_t)tail, .ys = { 0, (int64_t)k * n, 1 },
-            .as = { 0, n, 0 }
-        };
-        op(tts, &first);
-        op(tts, &middle);
-        op(tts, &last);
+        shifted(tts, OP_COPY, taps + (int64_t)kk * n, (int64_t)k * n, x,
+                NULL, ci, n, (int64_t)kk * dilation - left, k);
     }
     return taps;
 }
@@ -951,20 +961,15 @@ static void conv(struct supertonic * tts, float * y, const float * x,
     const bool    depthwise = w->shape[1] == 1 && ci > 1;
     const size_t  mark = tts->used;
     const double  started = seconds();
-    const float * taps = k == 1 ? x : unfolded(tts, x, ci, n, k, dilation,
-                                               causal);
     if (depthwise) {
         per_row(tts, OP_COPY, y, bias->data, NULL, co, n);
         for (int32_t kk = 0; kk < k; kk++) {
-            const struct map_args m = {
-                .y = y, .a = taps + (int64_t)kk * n, .b = w->data + kk,
-                .op = OP_FMA, .rows = co, .cols = n, .ys = { 0, n, 1 },
-                .as = { 0, (int64_t)k * n, 1 }, .bs = { 0, k, 0 }
-            };
-            op(tts, &m);
+            shifted(tts, OP_FMA, y, n, x, w->data + kk, co, n,
+                    (int64_t)kk * dilation - reach(k, dilation, causal), k);
         }
     } else {
-        product(tts, y, taps, n, w, bias, false);
+        product(tts, y, k == 1 ? x : unfolded(tts, x, ci, n, k, dilation,
+                                              causal), n, w, bias, false);
     }
     tts->used = mark;
     profile_add(tts, started,
@@ -1873,7 +1878,7 @@ static struct tts * supertonic_open(const char * path,
 }
 
 INSTALL(tts, supertonic,
-        .pack = "leok7v/supertonic/supertonic-q8.safetensors",
+        .pack = "leok7v/supertonic/supertonic-talk-q8_0.safetensors",
         .keys = "lang seed steps speed", .open = supertonic_open)
 
 #ifndef NO_MAIN

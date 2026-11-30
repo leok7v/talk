@@ -5,8 +5,8 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
-enum { WIDE = 32768, REGIONS = 4, SPANS = 4096, BATCH = 64, PAGE = 16384,
-       LANES = 256, SPLIT = 4, FEW = 16, DEEP = 1024 };
+enum { SPANS = 4096, BATCH = 64, PAGE = 16384, LANES = 256, SPLIT = 4,
+       FEW = 16, DEEP = 1024 };
 
 #define METAL(...) #__VA_ARGS__
 static const char * const products[] = {
@@ -195,31 +195,6 @@ static const char * const source = METAL(
         return x * (copysign(1.0f - tail, x) + 1.0f) * 0.5f;
     }
     struct soft { uint n; float scale; uint causal; };
-    kernel void blocks(device const char * w [[buffer(0)]],
-                       device const float * x [[buffer(1)]],
-                       device float * y [[buffer(2)]],
-                       constant uint & in [[buffer(3)]],
-                       uint o [[thread_position_in_grid]]) {
-        const uint count = in / 32;
-        ulong p = ulong(o) * count * 34;
-        float sum = 0.0f;
-        for (uint b = 0; b < count; b++) {
-            const float scale = as_type<half>(ushort(
-                ushort(uchar(w[p])) | ushort(uchar(w[p + 1])) << 8));
-            float4 part = float4(0.0f);
-            for (uint i = 0; i < 32; i += 4) {
-                const float4 q = float4(float(w[p + 2 + i]),
-                                        float(w[p + 3 + i]),
-                                        float(w[p + 4 + i]),
-                                        float(w[p + 5 + i]));
-                const device float * v = x + b * 32 + i;
-                part += q * float4(v[0], v[1], v[2], v[3]);
-            }
-            sum += scale * (part.x + part.y + part.z + part.w);
-            p += 34;
-        }
-        y[o] = sum;
-    }
     kernel void map(device float * y [[buffer(0)]],
                     device const float * a [[buffer(1)]],
                     device const float * b [[buffer(2)]],
@@ -343,13 +318,6 @@ struct tile {
     uint32_t slab;
 };
 
-struct region {
-    const uint8_t * codes;
-    id<MTLBuffer> weights;
-    id<MTLBuffer> x;
-    id<MTLBuffer> y;
-};
-
 struct span {
     uintptr_t base;
     size_t bytes;
@@ -362,7 +330,6 @@ struct metal {
     struct backend cpu;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> state;
     id<MTLComputePipelineState> maps;
     id<MTLComputePipelineState> norms;
     id<MTLComputePipelineState> softs;
@@ -372,44 +339,9 @@ struct metal {
     id<MTLCommandBuffer> last;
     id<MTLComputeCommandEncoder> encoder;
     int32_t ops;
-    struct region regions[REGIONS];
     struct span spans[SPANS];
     int32_t count;
 };
-
-static void region_make(struct metal * m, struct region * r,
-                        const struct blocks * w) {
-    const uintptr_t page = (uintptr_t)getpagesize();
-    const uintptr_t at = (uintptr_t)w->codes;
-    const size_t bytes = (size_t)w->out * (w->in / BLOCK) * (BLOCK + 2);
-    const uintptr_t first = at / page * page;
-    const uintptr_t last = (at + bytes + page - 1) / page * page;
-    r->weights = [m->device
-        newBufferWithBytesNoCopy:(void *)first length:last - first
-                         options:MTLResourceStorageModeShared deallocator:nil];
-    r->x = [m->device newBufferWithLength:(size_t)w->in * sizeof(float)
-                                  options:MTLResourceStorageModeShared];
-    r->y = [m->device newBufferWithLength:(size_t)w->out * sizeof(float)
-                                  options:MTLResourceStorageModeShared];
-    if (r->weights != nil && r->x != nil && r->y != nil) {
-        r->codes = w->codes;
-    } else {
-        *r = (struct region){ 0 };
-    }
-}
-
-static struct region * region_of(struct metal * m, const struct blocks * w) {
-    int32_t i = 0;
-    while (i < REGIONS && m->regions[i].codes != NULL &&
-           m->regions[i].codes != w->codes) {
-        i++;
-    }
-    if (i < REGIONS && m->regions[i].codes == NULL) {
-        region_make(m, &m->regions[i], w);
-    }
-    return i < REGIONS && m->regions[i].codes != NULL ? &m->regions[i] :
-           NULL;
-}
 
 static void metal_sync(struct backend * backend) {
     struct metal * m = (struct metal *)backend;
@@ -422,37 +354,6 @@ static void metal_sync(struct backend * backend) {
         m->ops = 0;
         [m->last waitUntilCompleted];
         m->last = nil;
-    }
-}
-
-static void metal_blocks(struct backend * backend, const struct blocks * w,
-                         const float * x, float * y) {
-    struct metal * m = (struct metal *)backend;
-    struct region * r = w->out >= WIDE && w->bits == 8 ? region_of(m, w) :
-                        NULL;
-    const uint32_t in = (uint32_t)w->in;
-    @autoreleasepool {
-        if (r != NULL) {
-            const NSUInteger wide = m->state.threadExecutionWidth;
-            id<MTLCommandBuffer> commands = [m->queue commandBuffer];
-            id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
-            memcpy(r->x.contents, x, (size_t)w->in * sizeof(float));
-            [e setComputePipelineState:m->state];
-            [e setBuffer:r->weights
-                  offset:(uintptr_t)w->codes % (uintptr_t)getpagesize()
-                 atIndex:0];
-            [e setBuffer:r->x offset:0 atIndex:1];
-            [e setBuffer:r->y offset:0 atIndex:2];
-            [e setBytes:&in length:sizeof in atIndex:3];
-            [e dispatchThreads:MTLSizeMake((NSUInteger)w->out, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(wide, 1, 1)];
-            [e endEncoding];
-            [commands commit];
-            [commands waitUntilCompleted];
-            memcpy(y, r->y.contents, (size_t)w->out * sizeof(float));
-        } else {
-            m->cpu.blocks(&m->cpu, w, x, y);
-        }
     }
 }
 
@@ -809,7 +710,6 @@ static struct backend * metal_open(const char * const * options) {
         m->cpu = *blas;
         m->backend.name = "metal";
         m->backend.queued = true;
-        m->backend.blocks = metal_blocks;
         m->backend.gemm = metal_gemm;
         m->backend.map = metal_map;
         m->backend.norm = metal_norm;
@@ -824,7 +724,6 @@ static struct backend * metal_open(const char * const * options) {
         id<MTLLibrary> library = [m->device newLibraryWithSource:@(source)
                                                          options:nil
                                                            error:nil];
-        m->state = pipeline(m, library, @"blocks");
         m->maps = pipeline(m, library, @"map");
         m->norms = pipeline(m, library, @"norm");
         m->softs = pipeline(m, library, @"soften");
@@ -842,7 +741,7 @@ static struct backend * metal_open(const char * const * options) {
     if (blas != NULL) {
         blas->close(blas);
     }
-    if (m != NULL && (m->state == nil || m->maps == nil || m->norms == nil ||
+    if (m != NULL && (m->maps == nil || m->norms == nil ||
                       m->softs == nil || m->tiles[FORMATS - 1] == nil)) {
         metal_close(&m->backend);
         m = NULL;

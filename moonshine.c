@@ -75,8 +75,9 @@ static const float * tensor(struct moonshine * self, const char * format,
     const long long to = span != NULL ? strtoll(next + 1, NULL, 10) : 0;
     const float * data = (const float *)(const void *)
         (self->file + 8 + self->header_size + from);
-    const bool fine = span != NULL &&
+    const bool fine = span != NULL && from >= 0 &&
                       (size_t)(to - from) == count * sizeof(float) &&
+                      8 + self->header_size + (size_t)to <= self->size &&
                       ((uintptr_t)data & 3) == 0 &&
                       memmem(at, (size_t)(end - at), "\"dtype\":\"F32\"",
                              13) != NULL;

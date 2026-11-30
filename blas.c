@@ -17,6 +17,12 @@ void GOMP_parallel(void (* run)(void *), void * data, unsigned threads,
 
 enum { PARTS = 16, GRAIN = 1 << 17, SMALL = 1 << 15 };
 
+#ifdef __APPLE__
+enum { REENTRANT = 1 };
+#else
+enum { REENTRANT = 0 };
+#endif
+
 struct spread {
     void (* run)(const void * context, int64_t first, int64_t last);
     const void * context;
@@ -133,10 +139,12 @@ static void gemm_run(const void * context, int64_t first, int64_t last) {
 
 static void blas_gemm(struct backend * backend, const struct gemm_args * g) {
     const int32_t batch = g->batch > 1 ? g->batch : 1;
+    const int64_t work = (int64_t)g->m * g->n * g->k;
     float * wide = g->format != W_F32 ? cpu_widen(g) : NULL;
     const struct gemm_args plain = cpu_plain(g, wide);
     (void)backend;
-    spread(gemm_run, &plain, batch, (int64_t)g->m * g->n * g->k);
+    spread(gemm_run, &plain, batch,
+           REENTRANT || work < SMALL ? work : 0);
     free(wide);
 }
 

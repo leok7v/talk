@@ -62,7 +62,7 @@ fetch() {
 falcon=leok7v/Falcon-H1-Tiny-Tool-Calling-90M-GGUF
 voice="leok7v/whistle:whistle.cact:17
 $falcon:Falcon-H1-Tiny-90M-Tool-Calling-Q8_0.gguf:116
-leok7v/supertonic:supertonic-q8.safetensors:112
+leok7v/supertonic:supertonic-talk-q8_0.safetensors:133
 leok7v/moonshine-tiny:model.safetensors:108
 leok7v/moonshine-tiny:tokenizer.json:2"
 qwen="leok7v/Qwen3.5-0.8B-Astra-GGUF:Qwen3.5-0.8B-Astra-Q8_0.gguf:812"

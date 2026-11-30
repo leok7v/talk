@@ -152,15 +152,31 @@ static void unit(float * x, int32_t rows, int32_t n) {
     }
 }
 
-static void convolve(float * y, const float * x, const struct layer * m) {
+static void silus(struct qwen * self, float * x, int32_t n, bool wide) {
+    float * e = floats(wide ? (size_t)n : 1);
+    for (int32_t i = 0; i < n && wide; i++) {
+        e[i] = -x[i];
+    }
+    if (wide) {
+        self->gguf.backend->exp(self->gguf.backend, e, e, n);
+    }
+    for (int32_t i = 0; i < n; i++) {
+        x[i] = wide ? x[i] / (1.0f + e[i]) : silu(x[i]);
+    }
+    free(e);
+}
+
+static void convolve(struct qwen * self, float * y, const float * x,
+                     const struct layer * m, bool wide) {
     for (int32_t c = 0; c < CONV; c++) {
         const float * w = m->conv_w + c * KERNEL;
         float sum = x[c] * w[KERNEL - 1];
         for (int32_t j = 0; j < KERNEL - 1; j++) {
             sum += m->conv[j * CONV + c] * w[j];
         }
-        y[c] = silu(sum);
+        y[c] = sum;
     }
+    silus(self, y, CONV, wide);
     memmove(m->conv, m->conv + CONV,
             (size_t)CONV * (KERNEL - 2) * sizeof(float));
     memcpy(m->conv + (KERNEL - 2) * CONV, x, CONV * sizeof(float));
@@ -191,10 +207,10 @@ static void delta(float * o, const float * q, const float * k,
     }
 }
 
-static void scan_row(float * o, float * conv, const float * mixed,
-                     const float * alpha, const float * beta,
-                     const struct layer * m) {
-    convolve(conv, mixed, m);
+static void scan_row(struct qwen * self, float * o, float * conv,
+                     const float * mixed, const float * alpha,
+                     const float * beta, const struct layer * m, bool wide) {
+    convolve(self, conv, mixed, m, wide);
     unit(conv, SCANS, STATE);
     unit(conv + KEY, SCANS, STATE);
     for (int32_t h = 0; h < SCANS; h++) {
@@ -220,11 +236,12 @@ static void scan(struct qwen * self, float * y, const float * x,
     gguf_linear(g, beta, x, &m->beta, SCANS, DIM, rows);
     gguf_linear(g, alpha, x, &m->alpha, SCANS, DIM, rows);
     for (int32_t r = 0; r < rows; r++) {
-        scan_row(o + r * VALUE, conv, mixed + r * CONV, alpha + r * SCANS,
-                 beta + r * SCANS, m);
+        scan_row(self, o + r * VALUE, conv, mixed + r * CONV,
+                 alpha + r * SCANS, beta + r * SCANS, m, rows > 1);
     }
+    silus(self, z, rows * VALUE, rows > 1);
     for (int32_t i = 0; i < rows * VALUE; i++) {
-        o[i] *= silu(z[i]);
+        o[i] *= z[i];
     }
     gguf_linear(g, y, o, &m->out, DIM, VALUE, rows);
     free(mixed);
@@ -296,8 +313,9 @@ static void feed(struct qwen * self, float * x, const struct layer * m,
     norm(n, x, m->post_norm, rows, DIM);
     gguf_linear(&self->gguf, up, n, &m->up, FFN, DIM, rows);
     gguf_linear(&self->gguf, gate, n, &m->gate, FFN, DIM, rows);
+    silus(self, gate, rows * FFN, rows > 1);
     for (int32_t i = 0; i < rows * FFN; i++) {
-        up[i] *= silu(gate[i]);
+        up[i] *= gate[i];
     }
     gguf_linear(&self->gguf, y, up, &m->down, DIM, FFN, rows);
     for (int32_t i = 0; i < rows * DIM; i++) {
@@ -508,18 +526,25 @@ static int32_t qwen_reply(struct llm * llm, char * text, int32_t capacity,
         scripted.script = script;
     }
     text[0] = 0;
+    c->alive = turn->alive;
+    c->who = turn->who;
     if (fits) {
         chat_feed(c);
     }
+    const bool fed = fits && c->fed_count == c->pending_count;
     turn->kept = c->kept;
     turn->fed = c->fed_count - c->kept;
-    const int32_t count = fits ? generate(self, &scripted, text, capacity) :
+    const int32_t count = fed ? generate(self, &scripted, text, capacity) :
                           0;
     const size_t lead = strspn(text, " \t\r\n");
     memmove(text, text + lead, strlen(text + lead) + 1);
-    c->pending_count = reply_at;
-    chat_content(c, &self->gguf, &format, text);
-    chat_special(c, &self->gguf, format.close);
+    if (fed) {
+        c->pending_count = reply_at;
+        chat_content(c, &self->gguf, &format, text);
+        chat_special(c, &self->gguf, format.close);
+    } else {
+        chat_rewind(c, 1);
+    }
     return count;
 }
 

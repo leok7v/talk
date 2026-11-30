@@ -567,6 +567,7 @@ bool gguf_open(struct gguf * g, const char * path, struct backend * backend,
         }
         g->data = g->file + ((uint64_t)(g->cursor - g->file) + g->alignment -
                              1) / g->alignment * g->alignment;
+        backend->adopt(backend, g->file, g->size);
     }
     return mapped && g->token_text != NULL && g->token_type != NULL &&
            g->merges.key != NULL;
@@ -581,6 +582,9 @@ void gguf_close(struct gguf * g) {
     free(g->token_text);
     free(g->token_size);
     free(g->token_type);
+    if (g->file != NULL && g->backend != NULL) {
+        g->backend->adopt(g->backend, g->file, 0);
+    }
     file_unmap(g->file, g->size);
 }
 
