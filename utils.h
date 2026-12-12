@@ -18,6 +18,31 @@ uint8_t * file_shared(const char * path, size_t size);
 void file_unmap(const uint8_t * data, size_t size);
 bool model_path(char * path, size_t size, const char * pack);
 float * floats(size_t count);
+float dot_product(const float * a, const float * b, int32_t n);
+
+struct keyed {
+    const float * keys;
+    const float * values;
+    int32_t key_step;
+    int32_t value_step;
+    int32_t key_size;
+    int32_t value_size;
+};
+
+void attend_keyed(const struct keyed * k, float * o, const float * q,
+                  int32_t count, float * score);
+
+struct safetensors {
+    const uint8_t * file;
+    size_t size;
+    const char * header;
+    size_t header_size;
+};
+
+bool safetensors_open(struct safetensors * s, const char * path);
+const uint8_t * safetensors_find(const struct safetensors * s,
+                                 const char * name, const char * dtype,
+                                 size_t * bytes);
 uint32_t le16(const uint8_t * p);
 uint32_t le32(const uint8_t * p);
 uint64_t le64(const uint8_t * p);

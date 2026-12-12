@@ -5,22 +5,12 @@
 
 enum { GROUP = 128 };
 
-static float cpu_dot(const float * restrict a, const float * restrict b,
-                     int32_t k) {
-    #pragma clang fp reassociate(on)
-    float sum = 0.0f;
-    for (int32_t p = 0; p < k; p++) {
-        sum += a[p] * b[p];
-    }
-    return sum;
-}
-
 static void cpu_rows(const struct gemm_args * g) {
     for (int32_t i = 0; i < g->m; i++) {
         const float * a = g->a + (size_t)i * g->lda;
         float * c = g->c + (size_t)i * g->ldc;
         for (int32_t j = 0; j < g->n; j++) {
-            c[j] += cpu_dot(a, g->b + (size_t)j * g->ldb, g->k);
+            c[j] += dot_product(a, g->b + (size_t)j * g->ldb, g->k);
         }
     }
 }
@@ -215,8 +205,8 @@ void cpu_packed(struct backend * backend, const struct packed * w,
             group_values(v, w->codes + at * group_bytes, lut, w->bits);
             for (int32_t i = 0; i < rows; i++) {
                 y[(size_t)i * w->out + r] +=
-                    norm * cpu_dot(v, t + (size_t)i * wide + g * GROUP,
-                                   GROUP);
+                    norm * dot_product(v, t + (size_t)i * wide + g * GROUP,
+                                       GROUP);
             }
         }
     }

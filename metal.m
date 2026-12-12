@@ -647,9 +647,32 @@ static void metal_tile_apart(struct metal * m, const struct gemm_args * g,
     metal_release(&m->backend, product);
 }
 
+static void metal_mps(struct metal * m, const struct gemm_args * g) {
+    const int32_t batch = g->batch > 1 ? g->batch : 1;
+    MPSMatrix * a = g->ta ?
+        matrix(m, g->a, g->k, g->m, g->lda, batch, g->sa) :
+        matrix(m, g->a, g->m, g->k, g->lda, batch, g->sa);
+    MPSMatrix * b = g->tb ?
+        matrix(m, g->b, g->n, g->k, g->ldb, batch, g->sb) :
+        matrix(m, g->b, g->k, g->n, g->ldb, batch, g->sb);
+    MPSMatrix * c = matrix(m, g->c, g->m, g->n, g->ldc, batch, g->sc);
+    MPSMatrixMultiplication * mm = [[MPSMatrixMultiplication alloc]
+        initWithDevice:m->device transposeLeft:g->ta
+        transposeRight:g->tb resultRows:(NSUInteger)g->m
+         resultColumns:(NSUInteger)g->n
+       interiorColumns:(NSUInteger)g->k alpha:1.0
+                  beta:g->fresh ? 0.0 : 1.0];
+    mm.batchSize = (NSUInteger)batch;
+    encoder(m);
+    [m->encoder endEncoding];
+    m->encoder = nil;
+    [mm encodeToCommandBuffer:m->commands leftMatrix:a rightMatrix:b
+                 resultMatrix:c];
+    queued(m);
+}
+
 static void metal_gemm(struct backend * backend, const struct gemm_args * g) {
     struct metal * m = (struct metal *)backend;
-    const int32_t batch = g->batch > 1 ? g->batch : 1;
     const bool mine = known(m, g->a) && known(m, g->b) && known(m, g->c) &&
                       ((g->format == W_F32 && !g->tc) || tiled(m, g));
     @autoreleasepool {
@@ -661,27 +684,7 @@ static void metal_gemm(struct backend * backend, const struct gemm_args * g) {
         } else if (tiled(m, g)) {
             metal_tile(m, g, 1);
         } else if ((int64_t)g->m * g->n * g->k > 0) {
-            MPSMatrix * a = g->ta ?
-                matrix(m, g->a, g->k, g->m, g->lda, batch, g->sa) :
-                matrix(m, g->a, g->m, g->k, g->lda, batch, g->sa);
-            MPSMatrix * b = g->tb ?
-                matrix(m, g->b, g->n, g->k, g->ldb, batch, g->sb) :
-                matrix(m, g->b, g->k, g->n, g->ldb, batch, g->sb);
-            MPSMatrix * c = matrix(m, g->c, g->m, g->n, g->ldc, batch,
-                                   g->sc);
-            MPSMatrixMultiplication * mm = [[MPSMatrixMultiplication alloc]
-                initWithDevice:m->device transposeLeft:g->ta
-                transposeRight:g->tb resultRows:(NSUInteger)g->m
-                 resultColumns:(NSUInteger)g->n
-               interiorColumns:(NSUInteger)g->k alpha:1.0
-                          beta:g->fresh ? 0.0 : 1.0];
-            mm.batchSize = (NSUInteger)batch;
-            encoder(m);
-            [m->encoder endEncoding];
-            m->encoder = nil;
-            [mm encodeToCommandBuffer:m->commands leftMatrix:a
-                          rightMatrix:b resultMatrix:c];
-            queued(m);
+            metal_mps(m, g);
         }
     }
 }

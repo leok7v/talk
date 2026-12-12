@@ -207,31 +207,16 @@ static void json_escape(struct bytes * out, const char * text) {
 static bool history_span(const char * body, size_t length,
                          const char ** begin, const char ** finish) {
     const char * limit = body + length;
-    const char * key = memmem(body, length, "\"history\"", 9);
-    const char * open = key != NULL ?
-                        memchr(key, '[', (size_t)(limit - key)) : NULL;
-    const char * p = open != NULL ? open + 1 : limit;
-    int depth = open != NULL ? 1 : -1;
-    char quote = 0;
-    while (p < limit && depth > 0) {
-        if (quote != 0 && *p == '\\') {
-            p++;
-        } else if (quote != 0) {
-            quote = *p == quote ? 0 : quote;
-        } else if (*p == '"') {
-            quote = '"';
-        } else if (*p == '[') {
-            depth++;
-        } else if (*p == ']') {
-            depth--;
-        }
-        p++;
-    }
-    if (depth == 0) {
+    const char * open = json_member(json_space(body, limit), limit,
+                                    "history");
+    const char * close = open != NULL && *open == '[' ?
+                         json_skip(open, limit) : NULL;
+    const bool whole = close != NULL && close > open + 1 && close[-1] == ']';
+    if (whole) {
         *begin = open + 1;
-        *finish = p - 1;
+        *finish = close - 1;
     }
-    return depth == 0;
+    return whole;
 }
 
 static long read_head(int fd, struct bytes * head) {
@@ -260,23 +245,14 @@ static long header_length(const char * head) {
     return value;
 }
 
-static void drain_body(int fd, size_t size) {
-    char part[chunk];
-    size_t left = size;
-    ssize_t n = 1;
-    while (left > 0 && n > 0) {
-        n = read(fd, part, left < sizeof part ? left : sizeof part);
-        left -= n > 0 ? (size_t)n : 0;
-    }
-}
-
 static bool read_body(int fd, struct bytes * body, size_t size) {
     char part[chunk];
     size_t left = size;
     ssize_t n = 1;
     while (left > 0 && n > 0) {
         n = read(fd, part, left < sizeof part ? left : sizeof part);
-        n = n > 0 && bytes_push(body, part, (size_t)n) ? n : 0;
+        n = n > 0 && (body == NULL || bytes_push(body, part, (size_t)n)) ?
+            n : 0;
         left -= (size_t)n;
     }
     return left == 0;
@@ -292,7 +268,7 @@ static int request_body(int fd, struct request * request,
     int status = 400;
     request->length = (long)length;
     if (length > body_limit) {
-        drain_body(fd, rest < drain_limit ? rest : drain_limit);
+        read_body(fd, NULL, rest < drain_limit ? rest : drain_limit);
         status = 413;
     } else if ((have == 0 ||
                 bytes_push(&request->body, head->data + end, have)) &&
@@ -427,12 +403,22 @@ static void upload_save(const struct request * request) {
     }
 }
 
-static int32_t engine_index(const char * name) {
+static int32_t listed_index(const char * (* listed)(int32_t),
+                            const char * name) {
     int32_t found = -1;
-    for (int32_t i = 0; asr_listed(i) != NULL; i++) {
-        found = strcmp(asr_listed(i), name) == 0 ? i : found;
+    for (int32_t i = 0; listed(i) != NULL; i++) {
+        found = strcmp(listed(i), name) == 0 ? i : found;
     }
     return found;
+}
+
+static void listed_names(struct bytes * json,
+                         const char * (* listed)(int32_t)) {
+    for (int32_t i = 0; listed(i) != NULL; i++) {
+        bytes_push(json, i > 0 ? ",\"" : "\"", i > 0 ? 2 : 1);
+        bytes_push(json, listed(i), strlen(listed(i)));
+        bytes_push(json, "\"", 1);
+    }
 }
 
 static struct asr * engine_at(int32_t index) {
@@ -448,19 +434,11 @@ static struct asr * engine_at(int32_t index) {
 static int handle_engines(int fd) {
     struct bytes json = { 0 };
     bytes_push(&json, "{\"asr\":[", 8);
-    for (int32_t i = 0; asr_listed(i) != NULL; i++) {
-        bytes_push(&json, i > 0 ? ",\"" : "\"", i > 0 ? 2 : 1);
-        bytes_push(&json, asr_listed(i), strlen(asr_listed(i)));
-        bytes_push(&json, "\"", 1);
-    }
+    listed_names(&json, asr_listed);
     bytes_push(&json, "],\"default\":\"", 13);
     bytes_push(&json, asr_listed(lead), strlen(asr_listed(lead)));
     bytes_push(&json, "\",\"llm\":[", 9);
-    for (int32_t i = 0; llm_listed(i) != NULL; i++) {
-        bytes_push(&json, i > 0 ? ",\"" : "\"", i > 0 ? 2 : 1);
-        bytes_push(&json, llm_listed(i), strlen(llm_listed(i)));
-        bytes_push(&json, "\"", 1);
-    }
+    listed_names(&json, llm_listed);
     bytes_push(&json, "],\"llm_default\":\"", 17);
     bytes_push(&json, llm_listed(chat_lead), strlen(llm_listed(chat_lead)));
     bytes_push(&json, "\"}", 2);
@@ -517,7 +495,7 @@ static int handle_transcribe(int fd,
         snprintf(name, sizeof name, "%s", asr_listed(lead));
     }
     const bool all = strcmp(name, "all") == 0;
-    const int32_t pick = all ? lead : engine_index(name);
+    const int32_t pick = all ? lead : listed_index(asr_listed, name);
     bytes_push(&json, "{\"texts\":[", 10);
     for (int32_t i = 0; count > 0 && asr_listed(i) != NULL; i++) {
         if (all || i == pick) {
@@ -541,29 +519,6 @@ static int handle_transcribe(int fd,
     return status;
 }
 
-static const char * object_end(const char * from, const char * finish) {
-    const char * p = from;
-    const char * end = NULL;
-    int depth = 0;
-    char quote = 0;
-    while (end == NULL && p < finish) {
-        if (quote != 0 && *p == '\\') {
-            p++;
-        } else if (quote != 0) {
-            quote = *p == quote ? 0 : quote;
-        } else if (*p == '"') {
-            quote = '"';
-        } else if (*p == '{') {
-            depth++;
-        } else if (*p == '}') {
-            depth--;
-            end = depth == 0 ? p + 1 : NULL;
-        }
-        p++;
-    }
-    return end != NULL ? end : finish;
-}
-
 static void history_walk(const char * body, size_t length) {
     const char * at = NULL;
     const char * finish = NULL;
@@ -572,7 +527,7 @@ static void history_walk(const char * body, size_t length) {
     if (history_span(body, length, &at, &finish)) {
         while (at < finish) {
             const char * open = memchr(at, '{', (size_t)(finish - at));
-            const char * end = open != NULL ? object_end(open, finish) :
+            const char * end = open != NULL ? json_skip(open, finish) :
                                finish;
             if (open != NULL &&
                 json_get(open, (size_t)(end - open), "role", role,
@@ -647,14 +602,6 @@ static void turn_request(struct turn * turn, const struct request * request,
     }
 }
 
-static int32_t chat_index(const char * name) {
-    int32_t found = -1;
-    for (int32_t i = 0; llm_listed(i) != NULL; i++) {
-        found = strcmp(llm_listed(i), name) == 0 ? i : found;
-    }
-    return found;
-}
-
 static struct llm * chat_at(int32_t index) {
     const bool listed = index >= 0 && index < engines_limit &&
                         llm_listed(index) != NULL;
@@ -668,7 +615,7 @@ static int32_t chat_turn(const struct request * request, const char * text,
                          char * answer, struct turn * turn) {
     char word[32];
     const int32_t index = query_get(request->query, "llm", word, sizeof word) ?
-                          chat_index(word) : chat_lead;
+                          listed_index(llm_listed, word) : chat_lead;
     int32_t made = -1;
     pthread_mutex_lock(lock_of(&llm_lock));
     llm = chat_at(index);
@@ -848,10 +795,10 @@ int main(int argc, char ** argv) {
     backend = backend_open(option(options, "gemm", NULL), options);
     must(backend != NULL, "gemm");
     settings = options;
-    lead = named != NULL ? engine_index(named) : 0;
+    lead = named != NULL ? listed_index(asr_listed, named) : 0;
     must(engine_at(lead) != NULL, "asr");
     const char * chat = option(options, "llm", NULL);
-    chat_lead = chat != NULL ? chat_index(chat) : 0;
+    chat_lead = chat != NULL ? listed_index(llm_listed, chat) : 0;
     llm = chat_at(chat_lead);
     must(llm != NULL, "llm");
     tts = tts_open(option(options, "tts", NULL), NULL, backend, options);

@@ -8,7 +8,7 @@ enum { GGUF_OWNED = 1024, GGUF_BLOCK = 32, GGUF_F32 = 0, GGUF_Q4_0 = 2,
        MARK_REPLY = 2, SAMPLER_STEPS = 32, SAMPLER_TOKENS = 1024,
        SAMPLER_CHOICES = 8, SAMPLER_TERMS = 8, SAMPLER_TEXT = 256,
        SAMPLER_BANNED = 32, SAMPLER_MARK = 5, CHAT_ROWS = 256,
-       CHAT_HEAD = 4096, CHAT_TRACKS = 64,
+       CHAT_HEAD = 4096, CHAT_TRACKS = 64, CHAT_CONTEXT = 16384,
        STEP_END = 0, STEP_FIXED = 1, STEP_SENTENCES = 2, STEP_CHOICE = 3,
        STEP_FREE = 4, STEP_TEXT = 5, STEP_NUMBER = 6 };
 
@@ -139,8 +139,47 @@ struct format {
     bool trim;
 };
 
+struct ffn {
+    const float * norm;
+    struct matrix up;
+    struct matrix gate;
+    struct matrix down;
+};
+
+struct talker {
+    struct llm llm;
+    struct gguf gguf;
+    struct chat chat;
+    char * tools;
+    int32_t position;
+    int32_t row;
+};
+
+void * talker_new(size_t size, const struct llm * methods,
+                  const struct chat * hooks);
+bool talker_options(const char * const * options, const char * weights,
+                    bool * packed, int32_t * context);
+void talker_reset(struct talker * t, const struct format * f);
+bool talker_tools(struct talker * t, const char * role,
+                  const char * content);
+int32_t talker_count(struct llm * llm, const char * role,
+                     const char * content);
+int32_t talker_room(struct llm * llm);
+void talker_rewind(struct llm * llm, int32_t messages);
+bool talker_fed(struct talker * t, struct turn * turn,
+                const struct format * f, bool think, int32_t * at);
+void talker_close(struct talker * t);
+
 void chat_attend(const struct attention * a, float * mix, const float * q,
                  int32_t first, int32_t rows);
+void rms_norm(float * y, const float * x, const float * weight, int32_t rows,
+              int32_t n, float eps);
+void rope_rates(float * rate, int32_t half, float base);
+void rope_turn(float * x, const float * rate, int32_t heads, int32_t head,
+               int32_t half, int32_t position);
+void silu_all(struct backend * backend, float * x, int32_t n, bool wide);
+void swiglu_feed(struct gguf * g, float * x, const struct ffn * f,
+                 int32_t dim, int32_t width, float eps, int32_t rows);
 bool chat_open(struct chat * c, int32_t context, const struct store * s);
 void chat_resume(struct chat * c);
 void chat_commit(struct chat * c);

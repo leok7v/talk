@@ -32,10 +32,7 @@ struct layer {
 struct moonshine {
     struct asr asr;
     struct backend * backend;
-    const uint8_t * file;
-    size_t size;
-    const char * header;
-    size_t header_size;
+    struct safetensors pack;
     const uint8_t * vocabulary;
     size_t vocabulary_size;
     const float * conv1;
@@ -60,93 +57,66 @@ struct moonshine {
 static const float * tensor(struct moonshine * self, const char * format,
                             int32_t layer, size_t count) {
     char name[NAME];
-    char key[NAME + 8];
-    char * next = NULL;
+    size_t bytes = 0;
     snprintf(name, sizeof name, format, layer);
-    const int size = snprintf(key, sizeof key, "\"%s\":{", name);
-    const char * at = memmem(self->header, self->header_size, key,
-                             (size_t)size);
-    const char * end = at != NULL ?
-        memchr(at + size, '}', self->header_size -
-               (size_t)(at + size - self->header)) : NULL;
-    const char * span = end != NULL ?
-        memmem(at, (size_t)(end - at), "\"data_offsets\":[", 16) : NULL;
-    const long long from = span != NULL ? strtoll(span + 16, &next, 10) : 0;
-    const long long to = span != NULL ? strtoll(next + 1, NULL, 10) : 0;
-    const float * data = (const float *)(const void *)
-        (self->file + 8 + self->header_size + from);
-    const bool fine = span != NULL && from >= 0 &&
-                      (size_t)(to - from) == count * sizeof(float) &&
-                      8 + self->header_size + (size_t)to <= self->size &&
-                      ((uintptr_t)data & 3) == 0 &&
-                      memmem(at, (size_t)(end - at), "\"dtype\":\"F32\"",
-                             13) != NULL;
+    const uint8_t * data = safetensors_find(&self->pack, name, "F32", &bytes);
+    const bool fine = data != NULL && bytes == count * sizeof(float) &&
+                      ((uintptr_t)data & 3) == 0;
     self->faults += fine ? 0 : 1;
-    return fine ? data : NULL;
+    return fine ? (const float *)(const void *)data : NULL;
+}
+
+static const float * layer_tensor(struct moonshine * self, const char * side,
+                                  int32_t layer, const char * what,
+                                  size_t count) {
+    char format[NAME];
+    snprintf(format, sizeof format, "model.%s.layers.%%d.%s", side, what);
+    return tensor(self, format, layer, count);
 }
 
 static struct attention attention_at(struct moonshine * self,
                                      const char * side, const char * kind,
                                      int32_t layer) {
     const size_t count = (size_t)HIDDEN * HIDDEN;
-    char format[NAME];
+    char what[NAME];
     struct attention a = { 0 };
-    snprintf(format, sizeof format, "model.%s.layers.%%d.%s.q_proj.weight",
-             side, kind);
-    a.q = tensor(self, format, layer, count);
-    snprintf(format, sizeof format, "model.%s.layers.%%d.%s.k_proj.weight",
-             side, kind);
-    a.k = tensor(self, format, layer, count);
-    snprintf(format, sizeof format, "model.%s.layers.%%d.%s.v_proj.weight",
-             side, kind);
-    a.v = tensor(self, format, layer, count);
-    snprintf(format, sizeof format, "model.%s.layers.%%d.%s.o_proj.weight",
-             side, kind);
-    a.o = tensor(self, format, layer, count);
+    snprintf(what, sizeof what, "%s.q_proj.weight", kind);
+    a.q = layer_tensor(self, side, layer, what, count);
+    snprintf(what, sizeof what, "%s.k_proj.weight", kind);
+    a.k = layer_tensor(self, side, layer, what, count);
+    snprintf(what, sizeof what, "%s.v_proj.weight", kind);
+    a.v = layer_tensor(self, side, layer, what, count);
+    snprintf(what, sizeof what, "%s.o_proj.weight", kind);
+    a.o = layer_tensor(self, side, layer, what, count);
     return a;
 }
 
+static void layer_open(struct moonshine * self, struct layer * layer,
+                       const char * side, int32_t l, int32_t up) {
+    layer->norm1 = layer_tensor(self, side, l, "input_layernorm.weight",
+                                HIDDEN);
+    layer->norm2 = layer_tensor(self, side, l,
+                                "post_attention_layernorm.weight", HIDDEN);
+    layer->self = attention_at(self, side, "self_attn", l);
+    layer->fc1 = layer_tensor(self, side, l, "mlp.fc1.weight",
+                              (size_t)up * HIDDEN);
+    layer->fc1_bias = layer_tensor(self, side, l, "mlp.fc1.bias",
+                                   (size_t)up);
+    layer->fc2 = layer_tensor(self, side, l, "mlp.fc2.weight",
+                              (size_t)HIDDEN * WIDE);
+    layer->fc2_bias = layer_tensor(self, side, l, "mlp.fc2.bias", HIDDEN);
+}
+
 static void encoder_open(struct moonshine * self, int32_t l) {
-    const char * base = "model.encoder.layers.%d.";
-    char format[NAME];
-    struct layer * layer = &self->encoder[l];
-    snprintf(format, sizeof format, "%sinput_layernorm.weight", base);
-    layer->norm1 = tensor(self, format, l, HIDDEN);
-    snprintf(format, sizeof format, "%spost_attention_layernorm.weight",
-             base);
-    layer->norm2 = tensor(self, format, l, HIDDEN);
-    layer->self = attention_at(self, "encoder", "self_attn", l);
-    snprintf(format, sizeof format, "%smlp.fc1.weight", base);
-    layer->fc1 = tensor(self, format, l, (size_t)WIDE * HIDDEN);
-    snprintf(format, sizeof format, "%smlp.fc1.bias", base);
-    layer->fc1_bias = tensor(self, format, l, WIDE);
-    snprintf(format, sizeof format, "%smlp.fc2.weight", base);
-    layer->fc2 = tensor(self, format, l, (size_t)HIDDEN * WIDE);
-    snprintf(format, sizeof format, "%smlp.fc2.bias", base);
-    layer->fc2_bias = tensor(self, format, l, HIDDEN);
+    layer_open(self, &self->encoder[l], "encoder", l, WIDE);
 }
 
 static void decoder_open(struct moonshine * self, int32_t l) {
-    const char * base = "model.decoder.layers.%d.";
-    char format[NAME];
     struct layer * layer = &self->decoder[l];
-    snprintf(format, sizeof format, "%sinput_layernorm.weight", base);
-    layer->norm1 = tensor(self, format, l, HIDDEN);
-    snprintf(format, sizeof format, "%spost_attention_layernorm.weight",
-             base);
-    layer->norm2 = tensor(self, format, l, HIDDEN);
-    snprintf(format, sizeof format, "%sfinal_layernorm.weight", base);
-    layer->norm3 = tensor(self, format, l, HIDDEN);
-    layer->self = attention_at(self, "decoder", "self_attn", l);
+    layer_open(self, layer, "decoder", l, 2 * WIDE);
+    layer->norm3 = layer_tensor(self, "decoder", l, "final_layernorm.weight",
+                                HIDDEN);
     layer->cross = attention_at(self, "decoder", "encoder_attn", l);
-    snprintf(format, sizeof format, "%smlp.fc1.weight", base);
-    layer->fc1 = tensor(self, format, l, (size_t)2 * WIDE * HIDDEN);
-    snprintf(format, sizeof format, "%smlp.fc1.bias", base);
-    layer->fc1_bias = tensor(self, format, l, 2 * WIDE);
-    snprintf(format, sizeof format, "%smlp.fc2.weight", base);
-    layer->fc2 = tensor(self, format, l, (size_t)HIDDEN * WIDE);
-    snprintf(format, sizeof format, "%smlp.fc2.bias", base);
-    layer->fc2_bias = tensor(self, format, l, HIDDEN);
     layer->keys = floats((size_t)(TOKENS + 1) * HIDDEN);
     layer->values = floats((size_t)(TOKENS + 1) * HIDDEN);
 }
@@ -211,16 +181,6 @@ static float gelu(float x) {
     return 0.5f * x * (1.0f + erff(x / 1.4142135f));
 }
 
-static float dot(const float * restrict a, const float * restrict b,
-                 int32_t n) {
-    #pragma clang fp reassociate(on)
-    float sum = 0.0f;
-    for (int32_t i = 0; i < n; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-
 static void layer_norm(float * y, const float * x, const float * gain,
                        int32_t rows) {
     for (int32_t r = 0; r < rows; r++) {
@@ -279,26 +239,12 @@ static void attend(float * out, const float * q, const float * keys,
                    const float * values, int32_t count) {
     float * score = floats((size_t)count);
     for (int32_t h = 0; h < HEADS; h++) {
-        float * o = out + h * HEAD;
-        float top = -INFINITY;
-        float sum = 0.0f;
-        for (int32_t s = 0; s < count; s++) {
-            score[s] = dot(q + h * HEAD, keys + (size_t)s * HIDDEN + h * HEAD,
-                           HEAD) / sqrtf((float)HEAD);
-            top = fmaxf(top, score[s]);
-        }
-        for (int32_t s = 0; s < count; s++) {
-            score[s] = expf(score[s] - top);
-            sum += score[s];
-        }
-        memset(o, 0, HEAD * sizeof(float));
-        for (int32_t s = 0; s < count; s++) {
-            const float * from = values + (size_t)s * HIDDEN + h * HEAD;
-            const float w = score[s] / sum;
-            for (int32_t d = 0; d < HEAD; d++) {
-                o[d] += w * from[d];
-            }
-        }
+        const struct keyed k = {
+            .keys = keys + h * HEAD, .values = values + h * HEAD,
+            .key_step = HIDDEN, .value_step = HIDDEN, .key_size = HEAD,
+            .value_size = HEAD
+        };
+        attend_keyed(&k, out + h * HEAD, q + h * HEAD, count, score);
     }
     free(score);
 }
@@ -561,7 +507,7 @@ static void moonshine_close(struct asr * asr) {
     }
     free(self->pool);
     file_unmap(self->vocabulary, self->vocabulary_size);
-    file_unmap(self->file, self->size);
+    file_unmap(self->pack.file, self->pack.size);
     free(self);
 }
 
@@ -600,15 +546,11 @@ static bool moonshine_map(struct moonshine * self, const char * path) {
     const int folder = slash != NULL ? (int)(slash - path) + 1 : 0;
     char side[512];
     snprintf(side, sizeof side, "%.*s%s", folder, path, tail);
-    self->file = file_map(path, &self->size);
+    const bool opened = safetensors_open(&self->pack, path);
     self->vocabulary = file_map(side, &self->vocabulary_size);
-    self->header_size = self->file != NULL && self->size > 8 ?
-                        (size_t)le64(self->file) : 0;
-    self->header = (const char *)self->file + 8;
     self->pool = self->vocabulary != NULL ?
                  malloc(self->vocabulary_size + 1) : NULL;
-    return self->pool != NULL && self->header_size > 0 &&
-           self->header_size < self->size - 8;
+    return self->pool != NULL && opened;
 }
 
 static struct asr * moonshine_open(const char * path,

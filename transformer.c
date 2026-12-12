@@ -588,39 +588,15 @@ void gguf_close(struct gguf * g) {
     file_unmap(g->file, g->size);
 }
 
-static float dot(const float * restrict a, const float * restrict b,
-                 int32_t n) {
-    #pragma clang fp reassociate(on)
-    float sum = 0.0f;
-    for (int32_t i = 0; i < n; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-
 static void attend(const struct attention * a, float * o, const float * q,
                    int32_t group, int32_t count, float * score) {
-    const int32_t step = a->groups * a->head;
-    const float * keys = a->keys + group * a->head;
-    const float * values = a->values + group * a->head;
-    float top = -INFINITY;
-    float sum = 0.0f;
-    for (int32_t s = 0; s < count; s++) {
-        score[s] = dot(q, keys + s * step, a->head) / sqrtf((float)a->head);
-        top = fmaxf(top, score[s]);
-    }
-    for (int32_t s = 0; s < count; s++) {
-        score[s] = expf(score[s] - top);
-        sum += score[s];
-    }
-    memset(o, 0, (size_t)a->head * sizeof(float));
-    for (int32_t s = 0; s < count; s++) {
-        const float * from = values + s * step;
-        const float w = score[s] / sum;
-        for (int32_t d = 0; d < a->head; d++) {
-            o[d] += w * from[d];
-        }
-    }
+    const struct keyed k = {
+        .keys = a->keys + group * a->head,
+        .values = a->values + group * a->head,
+        .key_step = a->groups * a->head, .value_step = a->groups * a->head,
+        .key_size = a->head, .value_size = a->head
+    };
+    attend_keyed(&k, o, q, count, score);
 }
 
 enum { LANES = 16 };
@@ -713,6 +689,76 @@ void chat_attend(const struct attention * a, float * mix, const float * q,
                i * a->groups / a->heads, first + 1, score);
     }
     free(score);
+}
+
+void rms_norm(float * y, const float * x, const float * weight, int32_t rows,
+              int32_t n, float eps) {
+    for (int32_t r = 0; r < rows; r++) {
+        const float * in = x + r * n;
+        const float gain = 1.0f / sqrtf(dot_product(in, in, n) / (float)n +
+                                        eps);
+        for (int32_t i = 0; i < n; i++) {
+            y[r * n + i] = in[i] * gain * weight[i];
+        }
+    }
+}
+
+void rope_rates(float * rate, int32_t half, float base) {
+    for (int32_t i = 0; i < half; i++) {
+        rate[i] = powf(base, -(float)(2 * i) / (float)(2 * half));
+    }
+}
+
+void rope_turn(float * x, const float * rate, int32_t heads, int32_t head,
+               int32_t half, int32_t position) {
+    for (int32_t i = 0; i < half; i++) {
+        const float c = cosf((float)position * rate[i]);
+        const float s = sinf((float)position * rate[i]);
+        for (int32_t h = 0; h < heads; h++) {
+            float * p = x + h * head;
+            const float a = p[i];
+            const float b = p[i + half];
+            p[i] = a * c - b * s;
+            p[i + half] = a * s + b * c;
+        }
+    }
+}
+
+void silu_all(struct backend * backend, float * x, int32_t n, bool wide) {
+    float * e = floats(wide ? (size_t)n : 1);
+    for (int32_t i = 0; i < n && wide; i++) {
+        e[i] = -x[i];
+    }
+    if (wide) {
+        backend->exp(backend, e, e, n);
+    }
+    for (int32_t i = 0; i < n; i++) {
+        x[i] = wide ? x[i] / (1.0f + e[i]) : x[i] / (1.0f + expf(-x[i]));
+    }
+    free(e);
+}
+
+void swiglu_feed(struct gguf * g, float * x, const struct ffn * f,
+                 int32_t dim, int32_t width, float eps, int32_t rows) {
+    float * n = floats((size_t)rows * dim);
+    float * up = floats((size_t)rows * width);
+    float * gate = floats((size_t)rows * width);
+    float * y = floats((size_t)rows * dim);
+    rms_norm(n, x, f->norm, rows, dim, eps);
+    gguf_linear(g, up, n, &f->up, width, dim, rows);
+    gguf_linear(g, gate, n, &f->gate, width, dim, rows);
+    silu_all(g->backend, gate, rows * width, rows > 1);
+    for (int32_t i = 0; i < rows * width; i++) {
+        up[i] *= gate[i];
+    }
+    gguf_linear(g, y, up, &f->down, dim, width, rows);
+    for (int32_t i = 0; i < rows * dim; i++) {
+        x[i] += y[i];
+    }
+    free(n);
+    free(up);
+    free(gate);
+    free(y);
 }
 
 static const uint32_t stored_magic = 0x54414c4c;
@@ -1172,4 +1218,81 @@ bool chat_fit(struct chat * c, struct turn * turn, int32_t head) {
         turn->dropped = last - first;
     }
     return !turn->full;
+}
+
+void * talker_new(size_t size, const struct llm * methods,
+                  const struct chat * hooks) {
+    struct talker * t = calloc(1, size);
+    if (t != NULL) {
+        t->llm = *methods;
+        t->chat = *hooks;
+        t->chat.engine = t;
+    }
+    return t;
+}
+
+bool talker_options(const char * const * options, const char * weights,
+                    bool * packed, int32_t * context) {
+    const char * form = option(options, "weights", weights);
+    const char * wanted = option(options, "context", NULL);
+    *context = wanted != NULL ? atoi(wanted) : CHAT_CONTEXT;
+    *packed = strcmp(form, "packed") == 0;
+    return (*packed || strcmp(form, "float") == 0) && *context >= 256 &&
+           *context <= 262144;
+}
+
+void talker_reset(struct talker * t, const struct format * f) {
+    chat_start(&t->chat, &t->gguf, f);
+    free(t->tools);
+    t->tools = NULL;
+}
+
+bool talker_tools(struct talker * t, const char * role,
+                  const char * content) {
+    const bool listed = strcmp(role, "tools") == 0;
+    if (listed && !t->chat.counting) {
+        free(t->tools);
+        t->tools = strdup(content);
+    }
+    return listed;
+}
+
+int32_t talker_count(struct llm * llm, const char * role,
+                     const char * content) {
+    struct talker * t = (struct talker *)llm;
+    t->chat.counting = true;
+    t->chat.counted = 0;
+    llm->message(llm, role, content);
+    t->chat.counting = false;
+    return t->chat.counted;
+}
+
+int32_t talker_room(struct llm * llm) {
+    const struct talker * t = (const struct talker *)llm;
+    return t->chat.context - t->chat.pending_count;
+}
+
+void talker_rewind(struct llm * llm, int32_t messages) {
+    chat_rewind(&((struct talker *)llm)->chat, messages);
+}
+
+bool talker_fed(struct talker * t, struct turn * turn,
+                const struct format * f, bool think, int32_t * at) {
+    struct chat * c = &t->chat;
+    const bool fits = chat_fit(c, turn, chat_head(c, &t->gguf, f, think));
+    *at = chat_reply(c, &t->gguf, f, think);
+    c->alive = turn->alive;
+    c->who = turn->who;
+    if (fits) {
+        chat_feed(c);
+    }
+    turn->kept = c->kept;
+    turn->fed = c->fed_count - c->kept;
+    return fits && c->fed_count == c->pending_count;
+}
+
+void talker_close(struct talker * t) {
+    gguf_close(&t->gguf);
+    chat_close(&t->chat);
+    free(t->tools);
 }

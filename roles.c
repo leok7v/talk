@@ -50,6 +50,16 @@ enum { PATH = 512, PIECES = 1024, VOICES = 8 };
                                    options) : NULL;                       \
     }
 
+#define LISTED(kind)                                                      \
+    const char * kind##_listed(int32_t index) {                           \
+        int32_t count = 0;                                                \
+        while (kind##_list[count] != NULL) {                              \
+            count++;                                                      \
+        }                                                                 \
+        return index >= 0 && index < count ? kind##_list[index]->name :   \
+               NULL;                                                      \
+    }
+
 #define KEYS(kind)                                                        \
     for (int32_t i = 0; kind##_list[i] != NULL; i++) {                    \
         keys_add(keys, size, kind##_list[i]->keys);                       \
@@ -146,20 +156,17 @@ void options_must(const char * const * options, const char * own) {
     }
 }
 
-const char * asr_listed(int32_t index) {
-    int32_t count = 0;
-    while (asr_list[count] != NULL) {
-        count++;
-    }
-    return index >= 0 && index < count ? asr_list[index]->name : NULL;
-}
+LISTED(asr)
+LISTED(llm)
 
-const char * llm_listed(int32_t index) {
-    int32_t count = 0;
-    while (llm_list[count] != NULL) {
-        count++;
-    }
-    return index >= 0 && index < count ? llm_list[index]->name : NULL;
+static int32_t wav_read(const char * const * options, float ** samples) {
+    size_t size = 0;
+    const uint8_t * data = file_map(option(options, "wav", "tmp/hello.wav"),
+                                    &size);
+    const int32_t count = data != NULL ? wav_samples(data, size, samples) :
+                          0;
+    must(count > 0, "wav");
+    return count;
 }
 
 struct heard {
@@ -186,17 +193,12 @@ static void pieces_print(const char * text, const struct pieces * pieces) {
 
 int asr_run(const char * name, const char * const * options) {
     char text[8192];
-    size_t size = 0;
     float * samples = NULL;
     struct piece list[PIECES];
     struct pieces pieces = { .list = list, .capacity = PIECES };
     struct heard heard = { 0 };
     options_must(options, "wav language gemm model pieces stream");
-    const uint8_t * data = file_map(option(options, "wav", "tmp/hello.wav"),
-                                    &size);
-    const int32_t count = data != NULL ? wav_samples(data, size, &samples) :
-                          0;
-    must(count > 0, "wav");
+    const int32_t count = wav_read(options, &samples);
     const double opened = seconds();
     struct backend * backend = backend_open(option(options, "gemm", NULL),
                                             options);
@@ -226,16 +228,11 @@ int asr_run(const char * name, const char * const * options) {
 
 int ss_run(const char * name, const char * const * options) {
     char path[PATH];
-    size_t size = 0;
     float * samples = NULL;
     float * voices[VOICES] = { 0 };
     options_must(options, "wav out gemm model");
     const char * out = option(options, "out", "tmp/ss");
-    const uint8_t * data = file_map(option(options, "wav", "tmp/hello.wav"),
-                                    &size);
-    const int32_t count = data != NULL ? wav_samples(data, size, &samples) :
-                          0;
-    must(count > 0, "wav");
+    const int32_t count = wav_read(options, &samples);
     struct backend * backend = backend_open(option(options, "gemm", NULL),
                                             options);
     must(backend != NULL, "gemm");
@@ -339,8 +336,8 @@ int llm_run(const char * name, const char * const * options) {
                                 options);
     must(llm != NULL, name);
     const double started = seconds();
-    const int32_t room = llm->room(llm);
     llm->reset(llm);
+    const int32_t room = llm->room(llm);
     if (tools[0] != 0) {
         llm->message(llm, "tools", tools);
     }

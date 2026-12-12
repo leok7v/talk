@@ -180,7 +180,8 @@ static void matrix_decode(struct whistle * self, float * out,
     }
 }
 
-static const uint8_t * record_at(struct whistle * self, int32_t index) {
+static const uint8_t * record_at(const struct whistle * self,
+                                 int32_t index) {
     return self->file + HEADER + 28 * 4 + (size_t)index * RECORD;
 }
 
@@ -301,22 +302,13 @@ static float silu(float x) {
     return x * sigmoid(x);
 }
 
-static float dot(const float * restrict a, const float * restrict b,
-                 int32_t n) {
-    #pragma clang fp reassociate(on)
-    float sum = 0.0f;
-    for (int32_t i = 0; i < n; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-
 static void norm(float * y, const float * x, const float * scale,
                  int32_t rows, int32_t n) {
     for (int32_t r = 0; r < rows; r++) {
         const float * in = x + (size_t)r * n;
         float * out = y + (size_t)r * n;
-        const float gain = 1.0f / sqrtf(dot(in, in, n) / (float)n + 1e-6f);
+        const float gain = 1.0f / sqrtf(dot_product(in, in, n) / (float)n +
+                                        1e-6f);
         for (int32_t i = 0; i < n; i++) {
             out[i] = (1.0f + scale[i]) * in[i] * gain;
         }
@@ -346,26 +338,11 @@ static void attend(float * out, const float * q, const float * k,
     float score[FRAMES];
     for (int32_t h = 0; h < HEADS; h++) {
         const int32_t g = h * groups / HEADS;
-        float * o = out + h * VD;
-        float top = -INFINITY;
-        float sum = 0.0f;
-        for (int32_t s = 0; s < count; s++) {
-            score[s] = dot(q + h * QK, k + ((size_t)s * groups + g) * QK,
-                           QK) / sqrtf((float)QK);
-            top = fmaxf(top, score[s]);
-        }
-        for (int32_t s = 0; s < count; s++) {
-            score[s] = expf(score[s] - top);
-            sum += score[s];
-        }
-        memset(o, 0, VD * sizeof(float));
-        for (int32_t s = 0; s < count; s++) {
-            const float * from = v + ((size_t)s * groups + g) * VD;
-            const float w = score[s] / sum;
-            for (int32_t d = 0; d < VD; d++) {
-                o[d] += w * from[d];
-            }
-        }
+        const struct keyed view = {
+            .keys = k + g * QK, .values = v + g * VD, .key_step = groups * QK,
+            .value_step = groups * VD, .key_size = QK, .value_size = VD
+        };
+        attend_keyed(&view, out + h * VD, q + h * QK, count, score);
     }
 }
 
@@ -607,6 +584,16 @@ static void gated(struct whistle * self, float * y, const float * mix,
     free(open);
 }
 
+static void gated_add(struct whistle * self, float * x, float * h,
+                      const float * mix, const struct attention * a,
+                      int32_t scale, int32_t share, int32_t rows) {
+    gated(self, h, mix, h, a, rows);
+    norm(h, h, self->tensors[scale], rows, DIM);
+    for (size_t i = 0; i < (size_t)rows * DIM; i++) {
+        x[i] += sigmoid(self->tensors[share][0]) * h[i];
+    }
+}
+
 static void fft(float * re, float * im) {
     for (int32_t i = 1, j = 0; i < FFT; i++) {
         int32_t bit = FFT >> 1;
@@ -815,11 +802,7 @@ static void encoder_attention(struct whistle * self, float * x, int32_t base,
         attend(mix + (size_t)t * DIM, q + (size_t)t * HEADS * QK, k, v,
                length, GROUPS);
     }
-    gated(self, h, mix, h, &a, rows);
-    norm(h, h, self->tensors[base + 2], rows, DIM);
-    for (size_t i = 0; i < (size_t)rows * DIM; i++) {
-        x[i] += sigmoid(self->tensors[base + 13][0]) * h[i];
-    }
+    gated_add(self, x, h, mix, &a, base + 2, base + 13, rows);
     free(h);
     free(q);
     free(k);
@@ -1005,7 +988,7 @@ static void recall(float * x, const float * key, const float * value) {
     float b[DIM];
     norm(a, x, none, 1, DIM);
     norm(b, key, none, 1, DIM);
-    const float alpha = sigmoid(dot(a, b, DIM) / sqrtf((float)DIM));
+    const float alpha = sigmoid(dot_product(a, b, DIM) / sqrtf((float)DIM));
     for (int32_t d = 0; d < DIM; d++) {
         x[d] += alpha * value[d];
     }
@@ -1088,11 +1071,7 @@ static void decoder_attention(struct whistle * self, float * x, int32_t l,
                GROUPS * VD * sizeof(float));
         attend_own(self, mix + (size_t)b * DIM, l, &beams[b], row);
     }
-    gated(self, h, mix, h, &a, count);
-    norm(h, h, self->tensors[base + 11], count, DIM);
-    for (size_t i = 0; i < (size_t)count * DIM; i++) {
-        x[i] += sigmoid(self->tensors[base + 12][0]) * h[i];
-    }
+    gated_add(self, x, h, mix, &a, base + 11, base + 12, count);
     free(h);
     free(q);
     free(k);
@@ -1171,11 +1150,7 @@ static void decoder_cross(struct whistle * self, float * x, int32_t l,
         node_at(self, &beams[b], beams[b].length - 1)->frame =
             peak(total + (size_t)b * m->length, m->length);
     }
-    gated(self, h, mix, h, &a, count);
-    norm(h, h, self->tensors[base + 8], count, DIM);
-    for (size_t i = 0; i < (size_t)count * DIM; i++) {
-        x[i] += sigmoid(self->tensors[base + 9][0]) * h[i];
-    }
+    gated_add(self, x, h, mix, &a, base + 8, base + 9, count);
     free(h);
     free(q);
     free(mix);
@@ -1528,7 +1503,7 @@ static int32_t window_end(const float * samples, int32_t at,
     float least = INFINITY;
     for (int32_t i = at + SAMPLES - SEARCH;
          count - at > SAMPLES && i <= last; i += HOP) {
-        const float energy = dot(samples + i, samples + i, SLICE);
+        const float energy = dot_product(samples + i, samples + i, SLICE);
         if (energy < least) {
             least = energy;
             end = i + SLICE / 2;
@@ -1588,27 +1563,30 @@ static size_t record_bytes(const uint8_t * record) {
            record[0] == FP16 ? count * 2 : 1;
 }
 
-static bool whistle_valid(const struct whistle * self) {
-    const uint8_t * f = self->file;
+static bool head_fits(const uint8_t * f, size_t size) {
     const size_t table = HEADER + 28 * 4 + (size_t)TENSORS * RECORD;
-    const bool head = f != NULL && self->size > table && le32(f) == TAG &&
-                      le32(f + 4) == TENSORS && le32(f + 8) == 28 &&
-                      le32(f + 20) == VOCAB && le32(f + 28) == DIM;
-    int32_t faults = head ? 0 : 1;
-    for (int32_t i = 0; head && i < TENSORS; i++) {
-        const uint8_t * record = f + HEADER + 28 * 4 + (size_t)i * RECORD;
-        const uint32_t bits = le32(record + 40);
-        faults += record[0] == CQ && bits != 2 && bits != 4 ? 1 : 0;
-        faults += le64(record + 20) > self->size ||
-                  record_bytes(record) > self->size - le64(record + 20) ?
-                  1 : 0;
+    return f != NULL && size > table && le32(f) == TAG &&
+           le32(f + 4) == TENSORS && le32(f + 8) == 28 &&
+           le32(f + 20) == VOCAB && le32(f + 28) == DIM;
+}
+
+static bool record_fits(const uint8_t * record, size_t size) {
+    const uint32_t bits = le32(record + 40);
+    return (record[0] != CQ || bits == 2 || bits == 4) &&
+           le64(record + 20) <= size &&
+           record_bytes(record) <= size - le64(record + 20);
+}
+
+static bool whistle_valid(const struct whistle * self) {
+    const bool head = head_fits(self->file, self->size);
+    int32_t i = 0;
+    while (head && i < TENSORS &&
+           record_fits(record_at(self, i), self->size)) {
+        i++;
     }
-    if (faults == 0) {
-        const uint8_t * record = f + HEADER + 28 * 4 +
-                                 (size_t)T_MANIFEST * RECORD;
-        faults += single(f + le64(record + 20)) == 3246.0f ? 0 : 1;
-    }
-    return faults == 0;
+    return i == TENSORS &&
+           single(self->file + le64(record_at(self, T_MANIFEST) + 20)) ==
+           3246.0f;
 }
 
 static void whistle_load(struct whistle * self) {

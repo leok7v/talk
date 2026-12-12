@@ -111,6 +111,39 @@ void file_unmap(const uint8_t * data, size_t size) {
     }
 }
 
+bool safetensors_open(struct safetensors * s, const char * path) {
+    s->file = file_map(path, &s->size);
+    s->header_size = s->file != NULL && s->size > 8 ? (size_t)le64(s->file) :
+                     0;
+    s->header = (const char *)s->file + 8;
+    return s->header_size > 0 && s->header_size < s->size - 8;
+}
+
+const uint8_t * safetensors_find(const struct safetensors * s,
+                                 const char * name, const char * dtype,
+                                 size_t * bytes) {
+    char key[256];
+    char kind[64];
+    char * next = NULL;
+    const int size = snprintf(key, sizeof key, "\"%s\":{", name);
+    const char * at = memmem(s->header, s->header_size, key, (size_t)size);
+    const char * end = at != NULL ?
+        memchr(at + size, '}', s->header_size -
+               (size_t)(at + size - s->header)) : NULL;
+    const char * span = end != NULL ?
+        memmem(at, (size_t)(end - at), "\"data_offsets\":[", 16) : NULL;
+    const long long from = span != NULL ? strtoll(span + 16, &next, 10) : 0;
+    const long long to = span != NULL ? strtoll(next + 1, NULL, 10) : 0;
+    const int kind_size = snprintf(kind, sizeof kind, "\"dtype\":\"%s\"",
+                                   dtype);
+    const bool fine = span != NULL && from >= 0 && to >= from &&
+                      8 + s->header_size + (size_t)to <= s->size &&
+                      memmem(at, (size_t)(end - at), kind,
+                             (size_t)kind_size) != NULL;
+    *bytes = fine ? (size_t)(to - from) : 0;
+    return fine ? s->file + 8 + s->header_size + from : NULL;
+}
+
 bool model_path(char * path, size_t size, const char * pack) {
     const char * home = getenv("HOME");
     const bool here = snprintf(path, size, "models/%s", pack) < (int)size &&
@@ -124,6 +157,39 @@ float * floats(size_t count) {
     float * p = calloc(count > 0 ? count : 1, sizeof(float));
     must(p != NULL, "memory");
     return p;
+}
+
+float dot_product(const float * restrict a, const float * restrict b,
+                  int32_t n) {
+    #pragma clang fp reassociate(on)
+    float sum = 0.0f;
+    for (int32_t i = 0; i < n; i++) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+void attend_keyed(const struct keyed * k, float * o, const float * q,
+                  int32_t count, float * score) {
+    float top = -INFINITY;
+    float sum = 0.0f;
+    for (int32_t s = 0; s < count; s++) {
+        score[s] = dot_product(q, k->keys + (size_t)s * k->key_step,
+                               k->key_size) / sqrtf((float)k->key_size);
+        top = fmaxf(top, score[s]);
+    }
+    for (int32_t s = 0; s < count; s++) {
+        score[s] = expf(score[s] - top);
+        sum += score[s];
+    }
+    memset(o, 0, (size_t)k->value_size * sizeof(float));
+    for (int32_t s = 0; s < count; s++) {
+        const float * from = k->values + (size_t)s * k->value_step;
+        const float w = score[s] / sum;
+        for (int32_t d = 0; d < k->value_size; d++) {
+            o[d] += w * from[d];
+        }
+    }
 }
 
 uint32_t le16(const uint8_t * p) {

@@ -6,7 +6,7 @@
 
 enum { DIM = 1024, LAYERS = 24, HEADS = 8, GROUPS = 2, HEAD = 256, ROT = 64,
        FFN = 3584, VOCAB = 248320, STATE = 128, SCANS = 16, KEY = 2048,
-       VALUE = 2048, CONV = 6144, KERNEL = 4, INTERVAL = 4, CONTEXT = 16384,
+       VALUE = 2048, CONV = 6144, KERNEL = 4, INTERVAL = 4,
        END_OF_TEXT = 248044, IM_END = 248046, THINK_END = 248069,
        SCRIPT = 4096 };
 
@@ -33,10 +33,7 @@ static const char tools_close[] =
 
 struct layer {
     const float * attn_norm;
-    const float * post_norm;
-    struct matrix up;
-    struct matrix gate;
-    struct matrix down;
+    struct ffn ffn;
     struct matrix qkv;
     struct matrix z;
     struct matrix beta;
@@ -58,17 +55,12 @@ struct layer {
 };
 
 struct qwen {
-    struct llm llm;
-    struct gguf gguf;
+    struct talker t;
     struct layer layers[LAYERS];
     const uint8_t * embed;
     const float * output_norm;
     struct matrix output;
     float rope_rate[ROT / 2];
-    struct chat chat;
-    int32_t position;
-    int32_t row;
-    char * tools;
     float last[DIM];
 };
 
@@ -77,14 +69,14 @@ static bool recurrent(int32_t l) {
 }
 
 static void layer_open(struct qwen * self, int32_t l) {
-    struct gguf * g = &self->gguf;
+    struct gguf * g = &self->t.gguf;
     struct layer * m = &self->layers[l];
-    const size_t cache = (size_t)self->chat.context * GROUPS * HEAD;
+    const size_t cache = (size_t)self->t.chat.context * GROUPS * HEAD;
     m->attn_norm = gguf_tensor(g, "blk.%d.attn_norm.weight", l);
-    m->post_norm = gguf_tensor(g, "blk.%d.post_attention_norm.weight", l);
-    m->up = gguf_matrix(g, "blk.%d.ffn_up.weight", l);
-    m->gate = gguf_matrix(g, "blk.%d.ffn_gate.weight", l);
-    m->down = gguf_matrix(g, "blk.%d.ffn_down.weight", l);
+    m->ffn.norm = gguf_tensor(g, "blk.%d.post_attention_norm.weight", l);
+    m->ffn.up = gguf_matrix(g, "blk.%d.ffn_up.weight", l);
+    m->ffn.gate = gguf_matrix(g, "blk.%d.ffn_gate.weight", l);
+    m->ffn.down = gguf_matrix(g, "blk.%d.ffn_down.weight", l);
     if (recurrent(l)) {
         m->qkv = gguf_matrix(g, "blk.%d.attn_qkv.weight", l);
         m->z = gguf_matrix(g, "blk.%d.attn_gate.weight", l);
@@ -109,10 +101,6 @@ static void layer_open(struct qwen * self, int32_t l) {
     }
 }
 
-static float silu(float x) {
-    return x / (1.0f + expf(-x));
-}
-
 static float sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -121,49 +109,14 @@ static float softplus(float x) {
     return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
 
-static float dot(const float * restrict a, const float * restrict b,
-                 int32_t n) {
-    #pragma clang fp reassociate(on)
-    float sum = 0.0f;
-    for (int32_t i = 0; i < n; i++) {
-        sum += a[i] * b[i];
-    }
-    return sum;
-}
-
-static void norm(float * y, const float * x, const float * weight,
-                 int32_t rows, int32_t n) {
-    for (int32_t r = 0; r < rows; r++) {
-        const float * in = x + r * n;
-        const float gain = 1.0f / sqrtf(dot(in, in, n) / (float)n + eps);
-        for (int32_t i = 0; i < n; i++) {
-            y[r * n + i] = in[i] * gain * weight[i];
-        }
-    }
-}
-
 static void unit(float * x, int32_t rows, int32_t n) {
     for (int32_t r = 0; r < rows; r++) {
         float * row = x + r * n;
-        const float gain = 1.0f / sqrtf(dot(row, row, n) + eps);
+        const float gain = 1.0f / sqrtf(dot_product(row, row, n) + eps);
         for (int32_t i = 0; i < n; i++) {
             row[i] *= gain;
         }
     }
-}
-
-static void silus(struct qwen * self, float * x, int32_t n, bool wide) {
-    float * e = floats(wide ? (size_t)n : 1);
-    for (int32_t i = 0; i < n && wide; i++) {
-        e[i] = -x[i];
-    }
-    if (wide) {
-        self->gguf.backend->exp(self->gguf.backend, e, e, n);
-    }
-    for (int32_t i = 0; i < n; i++) {
-        x[i] = wide ? x[i] / (1.0f + e[i]) : silu(x[i]);
-    }
-    free(e);
 }
 
 static void convolve(struct qwen * self, float * y, const float * x,
@@ -176,7 +129,7 @@ static void convolve(struct qwen * self, float * y, const float * x,
         }
         y[c] = sum;
     }
-    silus(self, y, CONV, wide);
+    silu_all(self->t.gguf.backend, y, CONV, wide);
     memmove(m->conv, m->conv + CONV,
             (size_t)CONV * (KERNEL - 2) * sizeof(float));
     memcpy(m->conv + (KERNEL - 2) * CONV, x, CONV * sizeof(float));
@@ -219,12 +172,12 @@ static void scan_row(struct qwen * self, float * o, float * conv,
               expf(softplus(alpha[h] + m->dt[h]) * m->a[h]),
               sigmoid(beta[h]));
     }
-    norm(o, o, m->scan_norm, SCANS, STATE);
+    rms_norm(o, o, m->scan_norm, SCANS, STATE, eps);
 }
 
 static void scan(struct qwen * self, float * y, const float * x,
                  const struct layer * m, int32_t rows) {
-    struct gguf * g = &self->gguf;
+    struct gguf * g = &self->t.gguf;
     float * mixed = floats((size_t)rows * CONV);
     float * conv = floats(CONV);
     float * z = floats((size_t)rows * VALUE);
@@ -239,7 +192,7 @@ static void scan(struct qwen * self, float * y, const float * x,
         scan_row(self, o + r * VALUE, conv, mixed + r * CONV,
                  alpha + r * SCANS, beta + r * SCANS, m, rows > 1);
     }
-    silus(self, z, rows * VALUE, rows > 1);
+    silu_all(g->backend, z, rows * VALUE, rows > 1);
     for (int32_t i = 0; i < rows * VALUE; i++) {
         o[i] *= z[i];
     }
@@ -252,47 +205,34 @@ static void scan(struct qwen * self, float * y, const float * x,
     free(alpha);
 }
 
-static void rope(const struct qwen * self, float * x, int32_t heads,
-                 int32_t position) {
-    for (int32_t i = 0; i < ROT / 2; i++) {
-        const float c = cosf((float)position * self->rope_rate[i]);
-        const float s = sinf((float)position * self->rope_rate[i]);
-        for (int32_t h = 0; h < heads; h++) {
-            float * p = x + h * HEAD;
-            const float a = p[i];
-            const float b = p[i + ROT / 2];
-            p[i] = a * c - b * s;
-            p[i + ROT / 2] = a * s + b * c;
-        }
-    }
-}
-
 static void attention(struct qwen * self, float * y, const float * x,
                       const struct layer * m, int32_t rows) {
-    struct gguf * g = &self->gguf;
+    struct gguf * g = &self->t.gguf;
     const int32_t wide = HEADS * HEAD;
     float * both = floats((size_t)rows * 2 * wide);
     float * q = floats((size_t)rows * wide);
     float * mix = floats((size_t)rows * wide);
-    float * k = m->keys + self->row * GROUPS * HEAD;
+    float * k = m->keys + self->t.row * GROUPS * HEAD;
     const struct attention a = {
         .backend = g->backend, .keys = m->keys, .values = m->values,
         .heads = HEADS, .groups = GROUPS, .head = HEAD
     };
     gguf_linear(g, both, x, &m->q, 2 * wide, DIM, rows);
     gguf_linear(g, k, x, &m->k, GROUPS * HEAD, DIM, rows);
-    gguf_linear(g, m->values + self->row * GROUPS * HEAD, x, &m->v,
+    gguf_linear(g, m->values + self->t.row * GROUPS * HEAD, x, &m->v,
                 GROUPS * HEAD, DIM, rows);
     for (int32_t j = 0; j < rows * HEADS; j++) {
         memcpy(q + j * HEAD, both + j * 2 * HEAD, HEAD * sizeof(float));
     }
-    norm(q, q, m->q_norm, rows * HEADS, HEAD);
-    norm(k, k, m->k_norm, rows * GROUPS, HEAD);
+    rms_norm(q, q, m->q_norm, rows * HEADS, HEAD, eps);
+    rms_norm(k, k, m->k_norm, rows * GROUPS, HEAD, eps);
     for (int32_t r = 0; r < rows; r++) {
-        rope(self, q + r * wide, HEADS, self->position + r);
-        rope(self, k + r * GROUPS * HEAD, GROUPS, self->position + r);
+        rope_turn(q + r * wide, self->rope_rate, HEADS, HEAD, ROT / 2,
+                  self->t.position + r);
+        rope_turn(k + r * GROUPS * HEAD, self->rope_rate, GROUPS, HEAD,
+                  ROT / 2, self->t.position + r);
     }
-    chat_attend(&a, mix, q, self->row, rows);
+    chat_attend(&a, mix, q, self->t.row, rows);
     for (int32_t j = 0; j < rows * HEADS; j++) {
         for (int32_t i = 0; i < HEAD; i++) {
             mix[j * HEAD + i] *= sigmoid(both[j * 2 * HEAD + HEAD + i]);
@@ -304,32 +244,12 @@ static void attention(struct qwen * self, float * y, const float * x,
     free(mix);
 }
 
-static void feed(struct qwen * self, float * x, const struct layer * m,
-                 int32_t rows) {
-    float * n = floats((size_t)rows * DIM);
-    float * up = floats((size_t)rows * FFN);
-    float * gate = floats((size_t)rows * FFN);
-    float * y = floats((size_t)rows * DIM);
-    norm(n, x, m->post_norm, rows, DIM);
-    gguf_linear(&self->gguf, up, n, &m->up, FFN, DIM, rows);
-    gguf_linear(&self->gguf, gate, n, &m->gate, FFN, DIM, rows);
-    silus(self, gate, rows * FFN, rows > 1);
-    for (int32_t i = 0; i < rows * FFN; i++) {
-        up[i] *= gate[i];
-    }
-    gguf_linear(&self->gguf, y, up, &m->down, DIM, FFN, rows);
-    for (int32_t i = 0; i < rows * DIM; i++) {
-        x[i] += y[i];
-    }
-    free(n);
-    free(up);
-    free(gate);
-    free(y);
-}
-
-static void forward(struct qwen * self, const int32_t * tokens,
-                    int32_t rows) {
+static void forward(void * engine, const int32_t * tokens, int32_t rows,
+                    int32_t position, int32_t row) {
+    struct qwen * self = engine;
     const size_t size = (size_t)rows * DIM;
+    self->t.position = position;
+    self->t.row = row;
     float * x = floats(3 * size);
     float * n = x + size;
     float * y = n + size;
@@ -338,7 +258,7 @@ static void forward(struct qwen * self, const int32_t * tokens,
     }
     for (int32_t l = 0; l < LAYERS; l++) {
         const struct layer * m = &self->layers[l];
-        norm(n, x, m->attn_norm, rows, DIM);
+        rms_norm(n, x, m->attn_norm, rows, DIM, eps);
         if (recurrent(l)) {
             scan(self, y, n, m, rows);
         } else {
@@ -347,18 +267,10 @@ static void forward(struct qwen * self, const int32_t * tokens,
         for (size_t i = 0; i < size; i++) {
             x[i] += y[i];
         }
-        feed(self, x, m, rows);
+        swiglu_feed(&self->t.gguf, x, &m->ffn, DIM, FFN, eps, rows);
     }
-    norm(self->last, x + size - DIM, self->output_norm, 1, DIM);
+    rms_norm(self->last, x + size - DIM, self->output_norm, 1, DIM, eps);
     free(x);
-}
-
-static void state_forward(void * engine, const int32_t * tokens,
-                          int32_t count, int32_t position, int32_t row) {
-    struct qwen * self = engine;
-    self->position = position;
-    self->row = row;
-    forward(self, tokens, count);
 }
 
 static void state_shift(void * engine, int32_t keep, int32_t count,
@@ -427,41 +339,15 @@ static const struct format format = {
 };
 
 static void qwen_reset(struct llm * llm) {
-    struct qwen * self = (struct qwen *)llm;
-    chat_start(&self->chat, &self->gguf, &format);
-    free(self->tools);
-    self->tools = NULL;
+    talker_reset((struct talker *)llm, &format);
 }
 
 static void qwen_message(struct llm * llm, const char * role,
                          const char * content) {
-    struct qwen * self = (struct qwen *)llm;
-    if (strcmp(role, "tools") != 0) {
-        chat_message(&self->chat, &self->gguf, &format, role, content,
-                     self->tools);
-    } else if (!self->chat.counting) {
-        free(self->tools);
-        self->tools = strdup(content);
+    struct talker * t = (struct talker *)llm;
+    if (!talker_tools(t, role, content)) {
+        chat_message(&t->chat, &t->gguf, &format, role, content, t->tools);
     }
-}
-
-static int32_t qwen_count(struct llm * llm, const char * role,
-                          const char * content) {
-    struct qwen * self = (struct qwen *)llm;
-    self->chat.counting = true;
-    self->chat.counted = 0;
-    qwen_message(llm, role, content);
-    self->chat.counting = false;
-    return self->chat.counted;
-}
-
-static int32_t qwen_room(struct llm * llm) {
-    const struct qwen * self = (const struct qwen *)llm;
-    return self->chat.context - self->chat.pending_count;
-}
-
-static void qwen_rewind(struct llm * llm, int32_t messages) {
-    chat_rewind(&((struct qwen *)llm)->chat, messages);
 }
 
 static bool going(const struct chat * c, const struct turn * turn,
@@ -473,7 +359,7 @@ static bool going(const struct chat * c, const struct turn * turn,
 
 static int32_t generate(struct qwen * self, struct turn * turn, char * text,
                         int32_t capacity) {
-    struct chat * c = &self->chat;
+    struct chat * c = &self->t.chat;
     struct sampler * s = malloc(sizeof *s);
     float * logits = floats(VOCAB);
     bool thought = turn->think > 0;
@@ -481,20 +367,20 @@ static int32_t generate(struct qwen * self, struct turn * turn, char * text,
     int32_t noted = 0;
     int32_t count = 0;
     must(s != NULL, "memory");
-    int32_t token = sampler_open(s, &self->gguf, c, turn) ? 0 : -1;
+    int32_t token = sampler_open(s, &self->t.gguf, c, turn) ? 0 : -1;
     while (going(c, turn, count, token)) {
-        gguf_linear(&self->gguf, logits, self->last, &self->output, VOCAB,
+        gguf_linear(&self->t.gguf, logits, self->last, &self->output, VOCAB,
                     DIM, 1);
         token = sampler_next(s, logits);
         if (going(c, turn, count, token) && !thought) {
-            size = gguf_text(&self->gguf, text, size, capacity, token);
+            size = gguf_text(&self->t.gguf, text, size, capacity, token);
             text[size] = 0;
             if (turn->said != NULL) {
                 turn->said(turn->who, text, size);
             }
         } else if (going(c, turn, count, token) && turn->thought != NULL &&
                    token != THINK_END) {
-            noted = gguf_text(&self->gguf, turn->thought, noted,
+            noted = gguf_text(&self->t.gguf, turn->thought, noted,
                               turn->thought_capacity, token);
             turn->thought[noted] = 0;
         }
@@ -513,35 +399,26 @@ static int32_t generate(struct qwen * self, struct turn * turn, char * text,
 static int32_t qwen_reply(struct llm * llm, char * text, int32_t capacity,
                           struct turn * turn) {
     struct qwen * self = (struct qwen *)llm;
-    struct chat * c = &self->chat;
+    struct chat * c = &self->t.chat;
     struct turn scripted = *turn;
     char script[SCRIPT];
-    const bool fits = chat_fit(c, turn, chat_head(c, &self->gguf, &format,
-                                                  turn->think > 0));
-    const int32_t reply_at = chat_reply(c, &self->gguf, &format,
-                                        turn->think > 0);
+    int32_t reply_at = 0;
     const char * given = turn->script != NULL ? turn->script : "*";
     if (turn->think > 0 && strstr(given, "</think>") == NULL) {
         snprintf(script, sizeof script, think_script, turn->think, given);
         scripted.script = script;
     }
     text[0] = 0;
-    c->alive = turn->alive;
-    c->who = turn->who;
-    if (fits) {
-        chat_feed(c);
-    }
-    const bool fed = fits && c->fed_count == c->pending_count;
-    turn->kept = c->kept;
-    turn->fed = c->fed_count - c->kept;
+    const bool fed = talker_fed(&self->t, turn, &format, turn->think > 0,
+                                &reply_at);
     const int32_t count = fed ? generate(self, &scripted, text, capacity) :
                           0;
     const size_t lead = strspn(text, " \t\r\n");
     memmove(text, text + lead, strlen(text + lead) + 1);
     if (fed) {
         c->pending_count = reply_at;
-        chat_content(c, &self->gguf, &format, text);
-        chat_special(c, &self->gguf, format.close);
+        chat_content(c, &self->t.gguf, &format, text);
+        chat_special(c, &self->t.gguf, format.close);
     } else {
         chat_rewind(c, 1);
     }
@@ -556,14 +433,12 @@ static void qwen_close(struct llm * llm) {
         free(self->layers[l].state);
         free(self->layers[l].conv);
     }
-    gguf_close(&self->gguf);
-    chat_close(&self->chat);
-    free(self->tools);
+    talker_close(&self->t);
     free(self);
 }
 
 static void qwen_load(struct qwen * self) {
-    struct gguf * g = &self->gguf;
+    struct gguf * g = &self->t.gguf;
     const bool packed = g->packed;
     uint32_t type = 0;
     uint64_t count = 0;
@@ -578,52 +453,42 @@ static void qwen_load(struct qwen * self) {
     g->packed = true;
     self->output = gguf_matrix(g, "token_embd.weight", 0);
     g->packed = packed;
-    for (int32_t i = 0; i < ROT / 2; i++) {
-        self->rope_rate[i] = powf(10000000.0f, -(float)(2 * i) / (float)ROT);
-    }
+    rope_rates(self->rope_rate, ROT / 2, 10000000.0f);
 }
 
-static struct qwen * qwen_new(void) {
-    struct qwen * self = calloc(1, sizeof *self);
-    if (self != NULL) {
-        self->llm = (struct llm){
-            .name = "qwen", .reset = qwen_reset, .message = qwen_message,
-            .count = qwen_count, .room = qwen_room, .reply = qwen_reply,
-            .rewind = qwen_rewind, .close = qwen_close
-        };
-        self->chat.engine = self;
-        self->chat.forward = state_forward;
-        self->chat.shift = state_shift;
-        self->chat.save = state_save;
-        self->chat.load = state_load;
-    }
-    return self;
-}
+static const struct llm methods = {
+    .name = "qwen", .reset = qwen_reset, .message = qwen_message,
+    .count = talker_count, .room = talker_room, .reply = qwen_reply,
+    .rewind = talker_rewind, .close = qwen_close
+};
+
+static const struct chat hooks = {
+    .forward = forward, .shift = state_shift, .save = state_save,
+    .load = state_load
+};
 
 static struct llm * qwen_open(const char * path, struct backend * backend,
                               const char * const * options) {
-    const char * weights = option(options, "weights", "float");
-    const char * wanted = option(options, "context", NULL);
-    const int32_t context = wanted != NULL ? atoi(wanted) : CONTEXT;
-    const bool packed = strcmp(weights, "packed") == 0;
-    const bool valid = (packed || strcmp(weights, "float") == 0) &&
-                       context >= 256 && context <= 262144;
+    bool packed = false;
+    int32_t context = 0;
+    const bool valid = talker_options(options, "float", &packed, &context);
     const struct store store = {
         .state_size = (LAYERS - LAYERS / INTERVAL) * state_bytes() +
                       DIM * sizeof(float)
     };
-    struct qwen * self = valid ? qwen_new() : NULL;
+    struct qwen * self = valid ?
+                         talker_new(sizeof *self, &methods, &hooks) : NULL;
     const bool mapped = self != NULL &&
-                        chat_open(&self->chat, context, &store) &&
-                        gguf_open(&self->gguf, path, backend, packed);
+                        chat_open(&self->t.chat, context, &store) &&
+                        gguf_open(&self->t.gguf, path, backend, packed);
     if (mapped) {
         qwen_load(self);
     }
-    const bool ready = mapped && self->gguf.faults == 0;
+    const bool ready = mapped && self->t.gguf.faults == 0;
     if (!ready && self != NULL) {
-        qwen_close(&self->llm);
+        qwen_close(&self->t.llm);
     }
-    return ready ? &self->llm : NULL;
+    return ready ? &self->t.llm : NULL;
 }
 
 INSTALL(llm, qwen,

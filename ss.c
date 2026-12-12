@@ -72,10 +72,7 @@ struct attractor {
 struct separator {
     struct ss ss;
     struct backend * backend;
-    const uint8_t * file;
-    size_t size;
-    const char * header;
-    size_t header_size;
+    struct safetensors pack;
     float * owned[OWNED];
     int32_t owned_count;
     int32_t faults;
@@ -117,31 +114,13 @@ static const float * find(struct separator * self, const char * prefix,
                           const char * suffix, int32_t format,
                           size_t bytes) {
     char name[NAME];
-    char kind[NAME];
-    char key[NAME + 8];
-    char * next = NULL;
+    size_t have = 0;
     snprintf(name, sizeof name, "%s%s%s", prefix, prefix[0] != 0 ? "." : "",
              suffix);
-    const int size = snprintf(key, sizeof key, "\"%s\":{", name);
-    const char * at = memmem(self->header, self->header_size, key,
-                             (size_t)size);
-    const char * end = at != NULL ?
-        memchr(at + size, '}', self->header_size -
-               (size_t)(at + size - self->header)) : NULL;
-    const char * span = end != NULL ?
-        memmem(at, (size_t)(end - at), "\"data_offsets\":[", 16) : NULL;
-    const long long from = span != NULL ? strtoll(span + 16, &next, 10) : 0;
-    const long long to = span != NULL ? strtoll(next + 1, NULL, 10) : 0;
-    const float * data = (const float *)(const void *)
-        (self->file + 8 + self->header_size + from);
-    const int kind_size = snprintf(kind, sizeof kind, "\"dtype\":\"%s\"",
-                                   dtypes[format]);
-    const bool fine = span != NULL && (size_t)(to - from) >= bytes &&
-                      (size_t)(to - from) < bytes + 16 &&
-                      8 + self->header_size + (size_t)to <= self->size &&
-                      memmem(at, (size_t)(end - at), kind,
-                             (size_t)kind_size) != NULL;
-    return fine ? data : NULL;
+    const uint8_t * data = safetensors_find(&self->pack, name, dtypes[format],
+                                            &have);
+    const bool fine = data != NULL && have >= bytes && have < bytes + 16;
+    return fine ? (const float *)(const void *)data : NULL;
 }
 
 static const float * tensor(struct separator * self, const char * prefix,
@@ -1136,10 +1115,10 @@ static void ss_close(struct ss * handle) {
     for (int32_t i = 0; i < self->owned_count; i++) {
         drop(self, self->owned[i]);
     }
-    if (self->file != NULL) {
-        self->backend->adopt(self->backend, self->file, 0);
+    if (self->pack.file != NULL) {
+        self->backend->adopt(self->backend, self->pack.file, 0);
     }
-    file_unmap(self->file, self->size);
+    file_unmap(self->pack.file, self->pack.size);
     free(self);
 }
 
@@ -1152,15 +1131,10 @@ static struct ss * ss_open_pack(const char * path, struct backend * backend,
             .name = "ss", .separate = ss_separate, .close = ss_close
         };
         self->backend = backend;
-        self->file = file_map(path, &self->size);
-        self->header_size = self->file != NULL && self->size > 8 ?
-                            (size_t)le64(self->file) : 0;
-        self->header = (const char *)self->file + 8;
     }
-    const bool mapped = self != NULL && self->header_size > 0 &&
-                        self->header_size < self->size - 8;
+    const bool mapped = self != NULL && safetensors_open(&self->pack, path);
     if (mapped) {
-        backend->adopt(backend, self->file, self->size);
+        backend->adopt(backend, self->pack.file, self->pack.size);
         weights_load(self);
         sync(self);
     }
